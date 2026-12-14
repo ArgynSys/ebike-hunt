@@ -20,7 +20,7 @@ flowchart LR
   D --> A[FastAPI + PWA screener]
 ```
 
-The scheduler selects up to three eligible queries per marketplace each scan. Avito seeds cover a country-wide newest-first search (`s=104`), a target-city path, a private-seller pass, and donor terms. The other marketplaces share the same query pool but apply their own search URL. The browser uses a persistent profile so an operator can complete a challenge. A detected challenge puts that source in cooldown; the app does not attempt to solve or evade it automatically.
+The scheduler selects up to three eligible queries per marketplace each scan. With the default 10-minute interval, this is up to 12 query attempts per cycle across four sources; the interval cannot be configured below 10 minutes. A single scan lock prevents scheduled and manual runs from overlapping. Per-request waits remain bounded and adaptive, and a detected challenge pauses that source for manual review while other sources continue. Avito seeds cover a country-wide newest-first search (`s=104`), a target-city path, a private-seller pass, and donor terms. The other marketplaces share the same query pool but apply their own search URL. The browser uses a persistent profile so an operator can complete a challenge; the app does not solve or evade a challenge automatically.
 
 ## Query miner and yield scheduler
 
@@ -84,4 +84,6 @@ The startup migration is additive and safe to rerun. A one-time scoring-policy m
 
 ## Telemetry and UI
 
-`GET /api/telemetry` reports host CPU and RAM, process RSS, estimated pages/hour, current source/query, per-source scan status, active/mined query counts, and the five strongest query keys over the last 24 hours. The PWA applies source, private-seller, target-city, budget, and text filters client-side. Its `Торг −15%` action copies a short offer based on the listing's advertised price.
+`GET /api/telemetry` reports host CPU and RAM, process RSS, estimated pages/hour, configured scan interval, current source/query, per-source scan status, active/mined query counts, and the five strongest query keys over the last 24 hours. The PWA applies source, private-seller, target-city, budget, and text filters client-side. Its `Торг −15%` action copies a short offer based on the listing's advertised price.
+
+The «Экспорт для ИИ» button sends the IDs currently visible after those filters to the authenticated `POST /api/export/ai` route. The route rechecks IDs against the selected database tab and returns a versioned JSON review bundle with scoring context and a Russian analysis prompt. It uses a strict field allowlist, omits structured seller-account fields, redacts common phone numbers, emails, long numeric contacts, and links embedded in listing text, and keeps the marketplace listing URL for verification. The file is downloaded locally and is never sent to an LLM by the application.

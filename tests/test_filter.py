@@ -111,6 +111,41 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(item["drop_pct"], 17)
         self.assertTrue(item["is_imba"])
 
+    def test_slash_and_listed_capacities_use_lower_bound_and_flag_range(self):
+        slash = evaluate_listing({"title": "BMAD Литий-ионный аккумулятор 72В 20/30/40/50/70/100 Ач", "price": 25219})
+        listed = evaluate_listing({"title": "GTK / Литий-ионный аккумулятор 72 В, 80 Ач, 100 Ач, 70 Ач, 60 Ач", "price": 43685})
+        self.assertEqual(slash["ah"], 20)
+        self.assertTrue(slash["flags"]["is_range"])
+        self.assertFalse(slash["is_imba"])
+        self.assertEqual(listed["ah"], 60)
+        self.assertTrue(listed["flags"]["is_range"])
+        self.assertFalse(listed["is_imba"])
+
+    def test_rejects_standalone_chargers_repairs_and_48v_18650_packs(self):
+        wb_charger = evaluate_listing({"title": "Нет бренда / Зарядное устройство для АКБ, 72В 40-45Ач", "price": 2555})
+        smart_charger = evaluate_listing({"title": "Умное зарядное 72V 40-45Ah для АКБ", "price": 6933})
+        repair = evaluate_listing({"title": "Сборка и ремон аккумуляторов для всего", "description": "72в 80ah", "price": 300})
+        pack_48v = evaluate_listing({"title": "Аккумулятор 48В 50Ач Li-ion 18650 + зарядное устройство", "price": 1960})
+        for item in (wb_charger, smart_charger, repair, pack_48v):
+            self.assertFalse(item["shortlist"], item["title"])
+
+    def test_single_cell_voltages_classify_as_diy_and_ignore_description_box_counts(self):
+        cells = evaluate_listing({
+            "title": "Ячейки EVE D21 NMC 50,5 Ач 3,65 В новые, Grade A",
+            "description": "Новые ячейки в заводских коробках по 20 шт.",
+            "price": 3400,
+        })
+        lot_per_unit = evaluate_listing({
+            "title": "Аккумуляторы lifepo4 Highstar 3.2V 50Ah (20 штук)",
+            "price": 2000,
+        })
+        self.assertEqual(cells["category"], "diy_cells")
+        self.assertEqual(cells["build_price"], 82000)
+        self.assertFalse(cells["shortlist"])
+        self.assertEqual(lot_per_unit["category"], "diy_cells")
+        self.assertEqual(lot_per_unit["build_price"], 54000)
+        self.assertFalse(lot_per_unit["shortlist"])
+
 
 if __name__ == "__main__":
     unittest.main()

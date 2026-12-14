@@ -1,6 +1,7 @@
 """Authenticated FastAPI PWA and background scan scheduler."""
 import asyncio
 import html
+import json
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -16,7 +17,18 @@ import requests
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 import db
-from config import AUTH_TOKEN, PORT, PUBLIC_IP, SCAN_INTERVAL_MIN, TARGET_CITY
+from config import (
+    AUTH_TOKEN,
+    BASE_RESALE_RUB,
+    BASE_WH,
+    PORT,
+    PUBLIC_IP,
+    SCAN_INTERVAL_MIN,
+    TARGET_CITY,
+    TARGET_SERIES,
+    TARGET_VOLTAGE,
+)
+from ai_export import build_ai_review
 from parser import get_runtime, run_scan
 from query_miner import seed_queries
 from workers import apply_quality_migration, run_maintenance
@@ -131,6 +143,51 @@ async def runs(request: Request):
     return JSONResponse(db.recent_runs())
 
 
+@app.post("/api/export/ai")
+async def export_for_ai(request: Request):
+    """Download a filtered, contact-redacted review bundle; no model API is called."""
+    require_auth(request)
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid JSON") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Expected a JSON object")
+
+    tab = payload.get("tab", "all")
+    sort = payload.get("sort", "price")
+    if not isinstance(tab, str) or tab not in {"all", "imba", "ready_72v", "diy_donor", "hidden"}:
+        raise HTTPException(422, "Unsupported screener tab")
+    if not isinstance(sort, str) or sort not in {"price", "net", "energy", "date"}:
+        raise HTTPException(422, "Unsupported sort mode")
+    raw_ids = payload.get("ids")
+    if not isinstance(raw_ids, list) or len(raw_ids) > 500:
+        raise HTTPException(422, "Expected up to 500 listing IDs")
+    try:
+        requested_ids = {
+            int(value) for value in raw_ids
+            if not isinstance(value, bool) and (isinstance(value, int) or str(value).isdigit())
+        }
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(422, "Listing IDs must be integers") from exc
+
+    current_rows = db.list_items(tab, sort, limit=500)
+    selected = [row for row in current_rows if row["id"] in requested_ids]
+    filters = payload.get("filters") if isinstance(payload.get("filters"), dict) else {}
+    document = build_ai_review(selected, filters=filters, target={
+        "city": TARGET_CITY,
+        "voltage_v": TARGET_VOLTAGE,
+        "series": TARGET_SERIES,
+        "base_wh": BASE_WH,
+        "base_resale_rub": BASE_RESALE_RUB,
+    })
+    return Response(
+        content=json.dumps(document, ensure_ascii=False, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="ebike-hunt-ai-review.json"'},
+    )
+
+
 @app.get("/api/telemetry")
 async def telemetry(request: Request):
     require_auth(request)
@@ -155,6 +212,7 @@ async def telemetry(request: Request):
         **_memory_telemetry(),
         "pages_per_hour": round(pages * 3600 / elapsed, 1),
         "pages_last_24h": pages,
+        "scan_interval_min": SCAN_INTERVAL_MIN,
         "active_source": runtime.get("active_source"),
         "active_query": runtime.get("active_query"),
         "scan_running": lock.locked(),

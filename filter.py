@@ -34,6 +34,8 @@ def parse_voltage(text: str) -> int | None:
     from config import TARGET_SERIES
     if re.search(rf"(?<!\d){TARGET_SERIES}\s*s(?!\w)", t):
         return TARGET_VOLTAGE
+    if re.search(r"(?<![\d.])3[.,](?:2|6|65|7)\s*(?:v|в)(?!\w)", t):
+        return 3
     vals = [float(value.replace(",", ".")) for value in re.findall(
         r"(?<!\d)(12[.,]8|12|24|25[.,]6|36|48|52|60|64|67[.,]2|72|74|84|86|96)\s*(?:v|в)(?!\w)", t, re.IGNORECASE)]
     if TARGET_VOLTAGE in vals or (TARGET_VOLTAGE == 72 and (74 in vals or 84 in vals)):
@@ -54,12 +56,32 @@ def parse_ah(text: str) -> float | None:
         value = float(number.replace(",", ".")) / 1000
         return value if 0.1 <= value <= 1000 else None
     unit = r"(?:a\s*\.?\s*h|ач|а\s*[·.]?\s*ч)"
+    slash = re.search(
+        rf"(?<![\d.])(\d+(?:[.,]\d+)?(?:\s*[/|]\s*\d+(?:[.,]\d+)?)+)\s*{unit}(?!\w)",
+        text,
+        re.IGNORECASE,
+    )
+    if slash:
+        vals = [
+            float(part.replace(",", "."))
+            for part in re.split(r"\s*[/|]\s*", slash.group(1))
+        ]
+        valid = [v for v in vals if 0.1 <= v <= 1000]
+        return min(valid) if valid else None
     match = re.search(rf"(?<![\d.])(\d+(?:[.,]\d+)?)\s*{unit}?\s*[-–—]\s*(\d+(?:[.,]\d+)?)\s*{unit}(?!\w)", text, re.IGNORECASE)
     if match:
-        value = float(match.group(1).replace(",", "."))
+        low_v = float(match.group(1).replace(",", "."))
+        high_v = float(match.group(2).replace(",", "."))
+        value = min(low_v, high_v)
         return value if 0.1 <= value <= 1000 else None
-    value = _number(rf"(?<![\d.])(\d+(?:[.,]\d+)?)\s*{unit}(?!\w)", text)
-    return value if value is not None and 0.1 <= value <= 1000 else None
+    all_ah = [
+        float(m.replace(",", "."))
+        for m in re.findall(rf"(?<![\d.])(\d+(?:[.,]\d+)?)\s*{unit}(?!\w)", text, re.IGNORECASE)
+    ]
+    valid = [v for v in all_ah if 0.1 <= v <= 1000]
+    if not valid:
+        return None
+    return min(valid) if len(set(valid)) > 1 else valid[0]
 
 
 def parse_wh(text: str) -> float | None:
@@ -109,7 +131,16 @@ def normalize_listing(raw: dict[str, Any]) -> dict[str, Any]:
     full_text = " ".join(x for x in (title, snippet, description) if x).strip()
     voltage = next((value for part in (title, snippet, description)
                     if (value := parse_voltage(part)) is not None), None)
-    range_match = bool(re.search(r"(?<![\d.])\d+(?:[.,]\d+)?\s*(?:a\s*\.?\s*h|ач|а\s*[·.]?\s*ч)?\s*[-–—]\s*\d+(?:[.,]\d+)?\s*(?:a\s*\.?\s*h|ач|а\s*[·.]?\s*ч)(?!\w)", full_text, re.IGNORECASE))
+    unit_re = r"(?:a\s*\.?\s*h|ач|а\s*[·.]?\s*ч)"
+    title_ah_vals = {
+        float(m.replace(",", "."))
+        for m in re.findall(rf"(?<![\d.])(\d+(?:[.,]\d+)?)\s*{unit_re}(?!\w)", title, re.IGNORECASE)
+    }
+    range_match = bool(
+        re.search(rf"(?<![\d.])\d+(?:[.,]\d+)?\s*{unit_re}?\s*[-–—]\s*\d+(?:[.,]\d+)?\s*{unit_re}(?!\w)", full_text, re.IGNORECASE)
+        or re.search(rf"(?<![\d.])\d+(?:[.,]\d+)?(?:\s*[/|]\s*\d+(?:[.,]\d+)?)+\s*{unit_re}(?!\w)", full_text, re.IGNORECASE)
+        or len({v for v in title_ah_vals if 0.1 <= v <= 1000}) >= 2
+    )
     supplied_ah = raw.get("ah")
     try:
         supplied_ah = float(supplied_ah) if supplied_ah is not None else None
@@ -131,8 +162,12 @@ def normalize_listing(raw: dict[str, Any]) -> dict[str, Any]:
         nominal_voltage = 64 if chemistry == "LiFePO4" and TARGET_VOLTAGE == 72 else (voltage or TARGET_VOLTAGE)
         wh = nominal_voltage * float(ah)
     title_low = title.casefold().replace("ё", "е")
-    cell_marker = bool(re.search(r"ячейк|элемент\w*|призм|\bcells?\b|\b(?:18650|21700|32700|60145|lf105)\b", title_low))
-    cell_spec = bool(re.search(r"lif?e?po4|\blfp\b|лифер|лфп|\bnmc\b|catl|\beve\b|lishen|samsung|\blg\b|\d+(?:[.,]\d+)?\s*(?:ah|ач|а\s*[·.]?\s*ч)|3[.,]2\s*(?:v|в)|\b\d{4,5}\s*mah", title_low))
+    pack_voltage_in_title = bool(re.search(r"(?<!\d)(?:12|24|36|48|52|60|64|72|74|84|96)\s*(?:v|в)(?!\w)", title_low))
+    explicit_cell_word = bool(re.search(r"ячейк|элемент\w*|призм|\bcells?\b|\blf\d{2,3}\b", title_low))
+    single_cell_voltage = bool(re.search(r"(?<![\d.])3[.,](?:2|6|65|7)\s*(?:v|в)(?!\w)", title_low))
+    cell_form_factor = bool(re.search(r"\b(?:18650|21700|32700|60145)\b", title_low))
+    cell_marker = explicit_cell_word or single_cell_voltage or (cell_form_factor and not pack_voltage_in_title)
+    cell_spec = bool(re.search(r"lif?e?po4|\blfp\b|лифер|лфп|\bnmc\b|\bncm\b|catl|\beve\b|lishen|samsung|\blg\b|\d+(?:[.,]\d+)?\s*(?:ah|ач|а\s*[·.]?\s*ч)|3[.,](?:2|6|65|7)\s*(?:v|в)|\b\d{4,5}\s*mah", title_low))
     is_cells = cell_marker and cell_spec
     flags = {
         "weak_charger": weak_charger, "has_charger": has_charger,
@@ -144,8 +179,12 @@ def normalize_listing(raw: dict[str, Any]) -> dict[str, Any]:
         "cell_brands": sorted(set(re.findall(r"CATL|EVE|Lishen|SK|Samsung|LG|JK\s*BMS|JBD|21700|призмы|пакеты", full_text, re.IGNORECASE))),
         "urgent": bool(re.search(r"срочно|торг|скину|разбор|не пригодился", low)),
     }
-    accessory = (bool(re.search(r"разъем|корпус|наклейк|сумк|гол(?:ая|ый)\s*bms|bms\s+без\s+банок", low)) or
-                 bool(re.search(r"^(?:зарядн\w*\s+устройств\w*|bms\b|бмс\b)", title_low))) and not is_cells
+    charger_title = bool(
+        re.search(r"(?:^|/\s*)(?:умн\w+\s+)?зарядн\w*(?:\s+устройств\w*)?\b", title_low)
+        or re.search(r"зарядн\w*(?:\s+устройств\w*)?\s+для\s+(?:акб|аккумулятор|батаре|электровел|электроскут)", title_low)
+        or re.search(r"(?:^|/\s*)(?:bms|бмс|балансир)\b", title_low)
+    )
+    accessory = (bool(re.search(r"разъем|корпус|наклейк|сумк|гол(?:ая|ый)\s*bms|bms\s+без\s+банок", low)) or charger_title) and not is_cells
     return {**raw, "title": title, "snippet": snippet, "description": description, "full_text": full_text,
             "price": price, "voltage": voltage, "ah": float(ah) if ah is not None else None,
             "wh": float(wh) if wh is not None else None, "flags": flags, "is_cells": is_cells,
@@ -159,7 +198,7 @@ def _category(item: dict[str, Any], text: str) -> str | None:
     """Classify from the product title and evidence, never from the search query alone."""
     title = item["title"].casefold().replace("ё", "е")
     title = re.sub(r"\s+", " ", title)
-    if re.search(r"светильник|светодиод|футболк|опыт\w* для детей|аренд\w*|прокат\w*|услуг\w*", title):
+    if re.search(r"светильник|светодиод|футболк|опыт\w* для детей|аренд\w*|прокат\w*|услуг\w*|ремонт\w*|\bремон\b|на заказ|изготовлени\w*", title):
         return None
     if item.get("is_cells"):
         return "diy_cells"
@@ -222,14 +261,16 @@ def evaluate_listing(raw: dict[str, Any], *, known_price: int | None = None) -> 
 
     build_price = None
     if category == "diy_cells" and price is not None:
-        # A clearly stated per-cell price is multiplied by 20. Otherwise treat
-        # the advertised price as the whole stated lot, then buy enough lots.
-        count_match = re.search(r"(?<!\d)(\d+)\s*(?:шт\.?|штук|элемент\w*|ячеек)", text)
+        # Read lot size from title/snippet to avoid matching unrelated packaging counts in descriptions.
+        lot_text = f"{item['title']} {item['snippet']}".casefold()
+        count_match = re.search(r"(?<!\d)(\d+)\s*(?:шт\.?|штук|элемент\w*|ячеек)", lot_text)
         count = int(count_match.group(1)) if count_match else 1
         one_cell = r"(?:одн(?:у|ой)|1)"
         per_cell = bool(re.search(rf"(?:цена|стоимость)(?:\s+указана)?\s+(?:за\s+)?{one_cell}\s*(?:ячейк|элемент)|за\s+{one_cell}\s*ячейк", text))
         unit_price = re.search(rf"(?<!\d)(\d[\d\s\u00a0]{{2,}})(?:\s*(?:₽|руб(?:\.|лей|ля)?))?\s*(?:цена|стоимость)?\s*(?:за\s+)?{one_cell}\s*(?:ячейк|элемент)", text)
         unit_price_value = int(re.sub(r"\D", "", unit_price.group(1))) if unit_price else price
+        if count > 1 and ah and ah >= 10 and (price / count) < 400:
+            per_cell = True
         price_for_20 = unit_price_value * 20 if per_cell else price * math.ceil(20 / max(1, count))
         build_price = price_for_20 + DIY_BMS_COST_RUB + DIY_CHARGER_COST_RUB + DIY_SUPPLIES_COST_RUB
         effective_price = build_price

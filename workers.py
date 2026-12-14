@@ -53,7 +53,7 @@ def recalculate_scores() -> int:
 def apply_quality_migration() -> int:
     """Rescore existing rows once and restart UCB aggregates without deleting history."""
     with db.connect() as conn:
-        if conn.execute("SELECT 1 FROM app_meta WHERE key='scoring_v2_since'").fetchone():
+        if conn.execute("SELECT 1 FROM app_meta WHERE key='scoring_v3_since'").fetchone():
             return 0
     updated = recalculate_scores()
     stamp = datetime.now(UTC).isoformat(timespec="microseconds")
@@ -66,7 +66,7 @@ def apply_quality_migration() -> int:
         conn.execute("""UPDATE detail_queue SET status='cancelled',updated_at=?
                        WHERE status IN ('queued','error','fetching') AND item_id IN
                        (SELECT id FROM items WHERE is_rejected=1)""", (stamp,))
-        conn.execute("INSERT OR IGNORE INTO app_meta(key,value) VALUES('scoring_v2_since',?)", (stamp,))
+        conn.execute("INSERT OR IGNORE INTO app_meta(key,value) VALUES('scoring_v3_since',?)", (stamp,))
     return updated
 
 

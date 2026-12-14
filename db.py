@@ -398,7 +398,9 @@ def complete_detail(item_id: int, description: str | None = None, error: str | N
 
 def telemetry_queries(limit: int = 5) -> list[dict]:
     with connect() as c:
-        since = c.execute("SELECT value FROM app_meta WHERE key='scoring_v2_since'").fetchone()
+        since = c.execute(
+            "SELECT value FROM app_meta WHERE key IN ('scoring_v3_since', 'scoring_v2_since') ORDER BY key DESC LIMIT 1"
+        ).fetchone()
         scoring_start = since[0] if since else "0000"
         return [dict(r) for r in c.execute("""SELECT q.id,q.source,q.query_text,q.region,
                SUM(qr.valid_found) valid_found,SUM(qr.imba_found) imba_found,
