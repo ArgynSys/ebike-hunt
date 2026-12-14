@@ -1,0 +1,14 @@
+[Unit]
+Description=Ebike Hunt virtual display and noVNC bridge
+After=network.target
+
+[Service]
+Type=simple
+User=<USER>
+WorkingDirectory=<PROJECT_DIR>
+ExecStart=<PROJECT_DIR>/scripts/start_vnc.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

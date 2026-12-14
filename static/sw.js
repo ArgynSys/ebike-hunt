@@ -1,0 +1,1 @@
+self.addEventListener('install',e=>e.waitUntil(caches.open('ebike-hunt-v1').then(c=>c.addAll(['/','/manifest.json','/static/icon.svg']))));self.addEventListener('fetch',e=>{if(e.request.method==='GET')e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)))});
