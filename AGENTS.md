@@ -27,6 +27,8 @@ These notes apply to Codex, Claude Code, Cursor, and other coding agents working
 6. Preserve SQLite data with additive migrations. Do not drop or rewrite a user's database as part of routine startup.
 7. Keep UI copy direct and utilitarian: no emojis, no generated filler, and no secret-bearing logs.
 8. Re-listing merges must preserve observed price history and use title, city, and photo evidence. Do not merge listings from explicitly different cities.
+9. A query term or category never proves a listing is a battery. Require product-title evidence and bounded single-card text; keep incomplete private candidates hidden until detail parsing finishes.
+10. Keep implausible capacity/energy outliers out of the screener, convert mAh explicitly, and preserve the lower-bound rule for capacity ranges.
 
 ## Add a marketplace parser
 

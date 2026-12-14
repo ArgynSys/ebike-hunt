@@ -64,15 +64,15 @@ def run_scan():
                     result["city"] = result["region"]
                 previous_price = db.previous_price(result["url"])
                 evaluated = evaluate_listing(result, known_price=previous_price)
-                if not evaluated.get("shortlist"):
+                if not evaluated.get("shortlist") and not evaluated.get("needs_detail"):
                     continue
-                if query_id in valid_groups:
+                if evaluated.get("shortlist") and query_id in valid_groups:
                     valid_groups[query_id].append(evaluated)
                 item_id, inserted, _previous, dropped = db.save_item(evaluated)
                 new += int(inserted)
-                if (evaluated.get("rub_per_100wh") is not None and evaluated["rub_per_100wh"] <= 1550) or (
-                    evaluated.get("seller_type") == "private" and evaluated.get("ah") is None
-                ):
+                if evaluated.get("needs_detail") or (
+                    evaluated.get("rub_per_100wh") is not None and evaluated["rub_per_100wh"] <= 1550
+                ) or (evaluated.get("seller_type") == "private" and evaluated.get("ah") is None):
                     priority = max(0.0, 1800.0 - float(evaluated.get("rub_per_100wh") or 1600))
                     priority += 200 if evaluated.get("seller_type") == "private" else 0
                     db.queue_detail(item_id, priority)

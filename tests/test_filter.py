@@ -8,6 +8,12 @@ class FilterTests(unittest.TestCase):
         for value in ["50ah", "50 ah", "50ач", "50 а·ч", "50Ач", "50,5 Ah"]:
             self.assertIn(parse_ah(value), (50, 50.5))
 
+    def test_capacity_parser_converts_mah_and_rejects_impossible_values(self):
+        self.assertEqual(parse_ah("52000mAh"), 52)
+        self.assertEqual(parse_ah("52 000 мАч"), 52)
+        self.assertIsNone(parse_ah("640000 Ah"))
+        self.assertIsNone(parse_ah("35000 Ah"))
+
     def test_parse_wh(self):
         self.assertEqual(parse_wh("5180 Вт·ч"), 5180)
 
@@ -50,6 +56,45 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(item["wh"], 3200)
         self.assertEqual(item["rub_per_100wh"], 1062.5)
         self.assertTrue(item["shortlist"])
+
+    def test_diy_cost_distinguishes_unit_price_from_lot_price(self):
+        unit = evaluate_listing({"title": "Ячейки LiFePO4 EVE MB31 314Ah, 4 шт",
+            "description": "10500 цена одной ячейки. Комплектом 4 штуки за 42000", "price": 10500})
+        lot = evaluate_listing({"title": "Ячейки LiFePO4 CATL 50Ah, 4 шт", "price": 8000})
+        self.assertEqual(unit["build_price"], 224000)
+        self.assertFalse(unit["shortlist"])
+        self.assertEqual(lot["build_price"], 54000)
+        self.assertEqual(lot["wh"], 3200)
+
+    def test_query_category_and_unrelated_page_text_do_not_make_a_listing_battery(self):
+        noisy = evaluate_listing({"category": "diy_cells", "title": "Светильник светодиодный призма",
+            "description": "Аккумулятор LiFePO4 CATL 150Ah 72V 9600Wh", "price": 1147})
+        shirt = evaluate_listing({"category": "diy_cells", "title": "Футболка с принтом Лунная призма",
+            "description": "Подходит для аккумуляторов 72V 50Ah", "price": 1099})
+        self.assertFalse(noisy["shortlist"])
+        self.assertFalse(shirt["shortlist"])
+        self.assertIn("not_battery_listing", noisy["rejected_reasons"])
+
+    def test_rejects_rentals_vehicles_and_unknown_voltage_batteries(self):
+        rental = evaluate_listing({"title": "Аренда электровелосипеда для курьера",
+            "description": "72V / 65Ah, аккумулятор", "price": 600})
+        vehicle = evaluate_listing({"title": "Rawrr MANTIS S, 2025, 300 км",
+            "description": "Электромотоцикл 72V 35Ah", "price": 170000})
+        car_battery = evaluate_listing({"title": "Аккумулятор Varta 60Ah", "price": 10900})
+        impossible = evaluate_listing({"title": "Аккумулятор высокотоковый 67.2V 640000Ah", "price": 28000})
+        self.assertFalse(rental["shortlist"])
+        self.assertFalse(vehicle["shortlist"])
+        self.assertFalse(car_battery["shortlist"])
+        self.assertFalse(impossible["shortlist"])
+        self.assertIsNone(impossible["ah"])
+
+    def test_donor_energy_uses_target_voltage_after_rebuild(self):
+        donor = evaluate_listing({"title": "Аккумулятор для электровелосипеда 48V 35Ah",
+            "description": "Под восстановление, BMS 40A", "price": 5000})
+        self.assertEqual(donor["category"], "donor")
+        self.assertEqual(donor["wh"], 2520)
+        self.assertEqual(donor["effective_price"], 15000)
+        self.assertTrue(donor["shortlist"])
 
     def test_aliexpress_customs_duty_and_charger(self):
         item = evaluate_listing({"source": "ali", "title": "АКБ 72V 50Ah зарядка 84V 10A", "price": 30000})

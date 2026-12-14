@@ -64,7 +64,7 @@ Effective cost adds:
 - JK BMS, charger, and supply estimates for a DIY 20S cell build;
 - a configured rebuild estimate for donor packs.
 
-The primary comparison is `effective_price / Wh × 100` ₽/100 Wh. An Ah range such as `25–120 Ah` always uses 25 Ah and cannot receive the top-value flag. A re-listing match uses title similarity, city compatibility, and a stable image URL; a lower observed price updates `prev_price` and `drop_pct`.
+The primary comparison is `effective_price / Wh × 100` ₽/100 Wh. A listing must identify a battery or cell in its product title; query terms and unrelated text elsewhere on a page are not sufficient. Search cards are bounded by text length and link count to avoid scoring a whole results page as one product. Explicit mAh values are converted to Ah, impossible capacities are rejected, and `MAX_TARGET_WH` bounds outlier packs. An Ah range such as `25–120 Ah` always uses 25 Ah and cannot receive the top-value flag. A re-listing match uses title similarity, city compatibility, and a stable image URL; a lower observed price updates `prev_price` and `drop_pct`.
 
 These are screening estimates. Listings may omit defects, chemistry, BMS ratings, delivery, or included accessories. Verify them before negotiating or buying.
 
@@ -74,13 +74,13 @@ These are screening estimates. Listings may omit defects, chemistry, BMS ratings
 
 Main tables:
 
-- `items`: normalized listing, estimate, tags, seller, price history, image and detail metadata.
+- `items`: normalized listing, estimate, tags, seller, price history, image and detail metadata. `detail_pending` hides incomplete private candidates until a full-card pass; `is_rejected` keeps failed quality rescoring out of the screener without deleting the row.
 - `runs`: marketplace scan status, pages, duration, and errors.
 - `queries` / `query_runs`: evolving search pool and its pull history.
 - `detail_queue`: prioritized full-card work.
 - `items_fts`: external-content FTS5 index over title, snippet, and description, maintained by triggers.
 
-The startup migration is safe to rerun. Before operating on a production database, stop the service or make a SQLite backup. The migration does not drop existing item or run data.
+The startup migration is additive and safe to rerun. A one-time scoring-policy migration rescores saved rows, resets only the derived UCB aggregates, preserves `query_runs` as history, and records the new telemetry start time. Before operating on a production database, stop the service or make a SQLite backup. The migration does not drop existing item or run data.
 
 ## Telemetry and UI
 

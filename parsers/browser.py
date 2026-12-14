@@ -1,18 +1,22 @@
 """Persistent, visible browser scraping with a human-operated captcha pause."""
 import asyncio
-import json
 import os
 import random
 import re
 import time
 from urllib.parse import quote_plus
 
-from config import BROWSER_PROFILE, PUBLIC_IP, PORT, AUTH_TOKEN, SEARCH_DELAY_MAX, SEARCH_DELAY_MIN
+from config import (
+    AUTH_TOKEN,
+    BROWSER_PROFILE,
+    PORT,
+    PUBLIC_IP,
+    SEARCH_DELAY_MAX,
+    SEARCH_DELAY_MIN,
+)
 from notifier import send_push
-from parsers.wb import parse_payload
 from pacing import AdaptivePacer
-
-from config import SEARCH_DELAY_MAX, SEARCH_DELAY_MIN
+from parsers.wb import parse_payload
 
 CAPTCHA_TEXT = ("подтвердите, что вы не робот", "проверка безопасности", "captcha", "unusual traffic",
                 "доступ ограничен", "проблема с ip", "страница не загрузилась из-за проблем с ip",
@@ -94,8 +98,26 @@ async def fetch(source, queries, detail_jobs=None, on_progress=None):
         for job in detail_jobs:
             try:
                 await page.goto(job["url"], wait_until="domcontentloaded", timeout=45000)
-                description = await page.locator("body").inner_text(timeout=12000)
-                output.append({"_detail_item_id": job["item_id"], "_detail_description": description[:30000]})
+                description = await page.locator("body").evaluate("""body => {
+                  const selectors = [
+                    '[data-marker="item-view/item-description"]', '[data-marker="item-view/item-params"]',
+                    '[data-marker="item-view/title-info"]', '[data-widget="webProductHeading"]',
+                    '[data-widget="webCharacteristics"]', '[data-widget="webDescription"]',
+                    '[data-widget="webPrice"]'
+                  ];
+                  const parts = [];
+                  const seen = new Set();
+                  for (const selector of selectors) {
+                    for (const node of document.querySelectorAll(selector)) {
+                      const text = (node.innerText || '').replace(/\\s+/g, ' ').trim();
+                      if (text && !seen.has(text)) { parts.push(text); seen.add(text); }
+                    }
+                  }
+                  if (parts.length) return parts.join('\\n').slice(0, 12000);
+                  const main = document.querySelector('main') || body;
+                  return (main.innerText || '').slice(0, 12000);
+                }""")
+                output.append({"_detail_item_id": job["item_id"], "_detail_description": description[:12000]})
             except Exception as exc:
                 output.append({"_detail_item_id": job["item_id"], "_detail_error": str(exc)[:300]})
         for query_spec in queries:
@@ -154,35 +176,49 @@ async def fetch(source, queries, detail_jobs=None, on_progress=None):
                 await page.mouse.wheel(0, random.randint(500, 900))
                 await asyncio.sleep(random.uniform(0.5, 1.0))
             cards = await page.locator("a[href]").evaluate_all("""els => els.map(a => {
-              const root = a.closest('[data-product-id], [class*="product-card"], [class*="ProductCard"], li') || a.parentElement?.parentElement || a;
+              const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+              const links = node => node ? node.querySelectorAll('a[href]').length : 999;
+              const textOf = node => clean(node?.innerText || '');
+              const bounded = node => {
+                const text = textOf(node);
+                return text.length >= 25 && text.length <= 1200 && links(node) <= 4;
+              };
+              let root = a.closest('[data-product-id], [class*="product-card"], [class*="ProductCard"], article, li');
+              if (!bounded(root)) {
+                root = null;
+                let node = a;
+                for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+                  if (bounded(node)) { root = node; break; }
+                }
+              }
+              root = root || a;
+              const text = textOf(root);
+              const generic = /^(?:новинка|распродажа|вау-цены|скидка|цена что надо|популярное|акция)$/i;
+              const usable = s => s && s.length > 8 && s.length <= 220 &&
+                !/(?:₽|руб|с купоном|купон)/i.test(s) && !generic.test(s);
               const titleNodes = [...root.querySelectorAll('h3, h2, [class*="title"], [data-pl*="title"]')];
-              const good = s => (s || '').replace(/\\s+/g,' ').trim();
-              const usable = s => s && !/(?:₽|руб|с купоном|купон)/i.test(s) && s.length > 8;
-              let title = titleNodes.map(n => good(n.innerText || n.getAttribute('title'))).find(usable) || '';
-              if (!title) title = (a.innerText || '').split('\\n').map(good).find(usable) || good(a.getAttribute('title'));
+              let title = titleNodes.map(n => clean(n.innerText || n.getAttribute('title'))).find(usable) || '';
+              if (!title) title = (a.innerText || '').split('\\n').map(clean).find(usable) || '';
+              if (!title) title = clean(a.getAttribute('title'));
               const img = root.querySelector('img') || a.querySelector('img');
               const image_url = img ? (img.currentSrc || img.getAttribute('src') || img.getAttribute('data-src') || img.getAttribute('data-lazy-src') || (img.getAttribute('srcset') || '').split(',')[0].trim().split(' ')[0]) : '';
-              const text = (root.innerText || a.innerText || '').trim();
               const descNode = root.querySelector('[class*="description"], [class*="Description"], [data-marker*="item-specific"]');
-              const snippet = good(descNode?.innerText || '');
-              const sellerText = good(root.querySelector('[class*="seller"], [class*="Seller"], [data-marker*="seller"]')?.innerText || text);
+              const snippet = clean(descNode?.innerText || '').slice(0, 500);
+              const sellerText = clean(root.querySelector('[class*="seller"], [class*="Seller"], [data-marker*="seller"]')?.innerText || '');
               let seller_type = null;
               if (/(частн|частное лицо|частный продавец)/i.test(sellerText)) seller_type = 'private';
               else if (/(магазин|компан|юрлицо|официальный продавец)/i.test(sellerText)) seller_type = 'shop';
               const pm = text.match(/(?:^|\\n)\\s*([0-9][0-9\\s.,]*)\\s*(?:₽|руб(?:\\.|лей|ля)?|р\\b)/i);
               const price = pm ? Number(pm[1].replace(/[^0-9]/g,'')) : null;
-              return {href:a.href, title, snippet, seller_type, price, image_url, text};
-            }).filter(x => x.text.length > 25 && x.href)""")
+              return {href:a.href, title, snippet, seller_type, price, image_url, text, link_count:links(root)};
+            }).filter(x => x.title && x.text.length >= 25 && x.text.length <= 1200 && x.link_count <= 4 && x.href)""")
             unique = set()
             for card in cards:
                 url = card["href"].split("#")[0]
-                if url in unique or not any(host in url for host in {"wildberries.ru", "avito.ru", "ozon.ru", "aliexpress.ru"}):
+                if url in unique or not any(host in url for host in ("wildberries.ru", "avito.ru", "ozon.ru", "aliexpress.ru")):
                     continue
                 unique.add(url)
-                lines = [x.strip() for x in card["text"].splitlines() if x.strip()]
                 title = (card.get("title") or "").strip()
-                if not title:
-                    title = next((line for line in lines if not any(term in line.casefold() for term in ("₽", "руб", "купон"))), "")
                 if not title:
                     continue
                 existing = next((item for item in reversed(output) if item.get("url", "").split("?")[0] == url.split("?")[0]), None) if source == "wb" else None
@@ -191,7 +227,7 @@ async def fetch(source, queries, detail_jobs=None, on_progress=None):
                     continue
                 output.append({"source": source, "category": category, "url": url, "title": title,
                                "snippet": card.get("snippet") or "", "seller_type": card.get("seller_type"),
-                               "price": card.get("price"), "description": " ".join(lines), "text": card["text"],
+                               "price": card.get("price"), "description": card["text"], "text": card["text"],
                                "image_url": card.get("image_url") or None, "query_text": query,
                                "query_id": query_id,
                                "region": query_spec.get("region", "country") if isinstance(query_spec, dict) else "country"})

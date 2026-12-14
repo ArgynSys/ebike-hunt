@@ -2,20 +2,28 @@
 import json
 import re
 import sqlite3
+from datetime import UTC, datetime
 from difflib import SequenceMatcher
-from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from config import DATABASE_PATH
 
+
 def now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 def normalize_url(url: str) -> str:
     p = urlsplit(url.strip())
-    query = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
-             if not (k.lower().startswith("utm_") or k.lower() in {"context", "from", "ref", "yclid", "gclid"})]
+    host = p.netloc.lower().split(":", 1)[0]
+    if any(host == domain or host.endswith("." + domain)
+           for domain in ("ozon.ru", "wildberries.ru", "aliexpress.ru")):
+        # Product pages use query parameters for recommendations and tracking;
+        # the stable listing identity is the product path.
+        query = []
+    else:
+        query = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
+                 if not (k.lower().startswith("utm_") or k.lower() in {"context", "from", "ref", "yclid", "gclid"})]
     path = re.sub(r"/+$", "", p.path) or "/"
     return urlunsplit((p.scheme.lower(), p.netloc.lower(), path, urlencode(sorted(query)), ""))
 
@@ -40,6 +48,7 @@ def init_db():
           tags TEXT NOT NULL DEFAULT '[]', build_price INTEGER, bms_a INTEGER, chemistry TEXT,
           dimensions TEXT, city TEXT, delivery_available INTEGER NOT NULL DEFAULT 0,
           detail_fetched_at TEXT, image_hash TEXT, image_width INTEGER, image_height INTEGER,
+          is_rejected INTEGER NOT NULL DEFAULT 0, detail_pending INTEGER NOT NULL DEFAULT 0,
           duplicate_of INTEGER, query_region TEXT
         );
         CREATE TABLE IF NOT EXISTS runs (
@@ -84,6 +93,8 @@ def init_db():
             "bms_a": "INTEGER", "chemistry": "TEXT", "dimensions": "TEXT", "city": "TEXT",
             "delivery_available": "INTEGER NOT NULL DEFAULT 0", "detail_fetched_at": "TEXT",
             "image_hash": "TEXT", "image_width": "INTEGER", "image_height": "INTEGER",
+            "is_rejected": "INTEGER NOT NULL DEFAULT 0",
+            "detail_pending": "INTEGER NOT NULL DEFAULT 0",
             "duplicate_of": "INTEGER",
             "query_region": "TEXT",
         }
@@ -193,7 +204,7 @@ def find_relisting(item: dict, conn=None):
     conn = conn or connect()
     try:
         candidates = conn.execute(
-            """SELECT * FROM items WHERE source=? AND is_hidden=0 AND duplicate_of IS NULL
+            """SELECT * FROM items WHERE source=? AND is_hidden=0 AND is_rejected=0 AND detail_pending=0 AND duplicate_of IS NULL
                ORDER BY last_seen_at DESC LIMIT 300""",
             (item.get("source"),)).fetchall()
         best, best_score = None, 0.0
@@ -213,12 +224,12 @@ def find_relisting(item: dict, conn=None):
 def merge_image_relisting(item_id: int) -> bool:
     """Merge a newly hashed image re-post into the current row and retain its price drop."""
     with connect() as c:
-        candidate = c.execute("SELECT * FROM items WHERE id=? AND duplicate_of IS NULL", (item_id,)).fetchone()
+        candidate = c.execute("SELECT * FROM items WHERE id=? AND is_rejected=0 AND detail_pending=0 AND duplicate_of IS NULL", (item_id,)).fetchone()
         if not candidate or not candidate["image_hash"]:
             return False
         candidate_data = dict(candidate)
         rows = c.execute("""SELECT * FROM items WHERE source=? AND id<>? AND duplicate_of IS NULL
-                           AND is_hidden=0 AND image_hash IS NOT NULL ORDER BY last_seen_at DESC LIMIT 300""",
+                           AND is_hidden=0 AND is_rejected=0 AND detail_pending=0 AND image_hash IS NOT NULL ORDER BY last_seen_at DESC LIMIT 300""",
                          (candidate["source"], item_id)).fetchall()
         match = next((row for row in rows if listing_similarity(candidate_data, dict(row)) > 0), None)
         if not match:
@@ -275,20 +286,20 @@ def save_item(item):
                   item.get("drop_pct", 0), json.dumps(item.get("tags", []), ensure_ascii=False), item.get("build_price"),
                   item.get("bms_a"), item.get("chemistry"), item.get("dimensions"), item.get("city"),
                   int(bool(item.get("delivery_available"))), item.get("image_hash"), item.get("image_width"),
-                  item.get("image_height"), item.get("region"))
+                  item.get("image_height"), item.get("region"), int(bool(item.get("needs_detail"))))
         if old:
             # Keep one visible row for a re-post; carry forward the observed price drop.
             c.execute("""UPDATE items SET source=?,url=?,title=?,prev_price=CASE WHEN price IS NOT ? THEN price ELSE prev_price END,
                        price=?,effective_price=?,ah=?,wh=?,rub_per_100wh=?,is_imba=?,flags=?,last_seen_at=?,image_url=?,
                        category=?,snippet=?,description=?,seller_type=?,gain_pct=?,net_upgrade_cost=?,drop_pct=?,tags=?,build_price=?,
                        bms_a=?,chemistry=?,dimensions=?,city=?,delivery_available=?,image_hash=?,image_width=?,image_height=?,
-                       query_region=? WHERE id=?""",
+                       query_region=?,detail_pending=?,is_rejected=0 WHERE id=?""",
                       (*values[:3], values[3], *values[3:10], now(), *values[10:], old["id"]))
             return old["id"], False, previous, dropped
         cur = c.execute("""INSERT INTO items(source,url,title,price,effective_price,ah,wh,rub_per_100wh,is_imba,flags,first_seen_at,last_seen_at,image_url,
                      category,snippet,description,seller_type,gain_pct,net_upgrade_cost,drop_pct,tags,build_price,
-                     bms_a,chemistry,dimensions,city,delivery_available,image_hash,image_width,image_height,query_region)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     bms_a,chemistry,dimensions,city,delivery_available,image_hash,image_width,image_height,query_region,detail_pending)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                      (*values[:10], now(), now(), *values[10:]))
         return cur.lastrowid, True, None, False
 
@@ -301,7 +312,7 @@ def list_items(tab="all", sort="price", limit=500):
     order = {"price": ("drop_pct DESC, rub_per_100wh IS NULL, rub_per_100wh ASC" if tab == "imba" else "rub_per_100wh IS NULL, rub_per_100wh ASC"),
              "net": "net_upgrade_cost IS NULL, net_upgrade_cost ASC",
              "energy": "wh DESC", "date": "last_seen_at DESC"}.get(sort, "rub_per_100wh IS NULL, rub_per_100wh ASC")
-    where = "is_hidden=1 AND duplicate_of IS NULL" if tab == "hidden" else "is_hidden=0 AND duplicate_of IS NULL AND is_imba=1" if tab == "imba" else "is_hidden=0 AND duplicate_of IS NULL AND category='ready_72v'" if tab == "ready_72v" else "is_hidden=0 AND duplicate_of IS NULL AND category IN ('diy_cells','donor')" if tab == "diy_donor" else "is_hidden=0 AND duplicate_of IS NULL"
+    where = "is_hidden=1 AND is_rejected=0 AND detail_pending=0 AND duplicate_of IS NULL" if tab == "hidden" else "is_hidden=0 AND is_rejected=0 AND detail_pending=0 AND duplicate_of IS NULL AND is_imba=1" if tab == "imba" else "is_hidden=0 AND is_rejected=0 AND detail_pending=0 AND duplicate_of IS NULL AND category='ready_72v'" if tab == "ready_72v" else "is_hidden=0 AND is_rejected=0 AND detail_pending=0 AND duplicate_of IS NULL AND category IN ('diy_cells','donor')" if tab == "diy_donor" else "is_hidden=0 AND is_rejected=0 AND detail_pending=0 AND duplicate_of IS NULL"
     with connect() as c:
         rows = [dict(r) for r in c.execute(f"SELECT * FROM items WHERE {where} ORDER BY {order} LIMIT ?", (limit,))]
         for row in rows:
@@ -316,8 +327,8 @@ def item_counts():
         counts = {r["key"]: r["n"] for r in c.execute("""SELECT key,COUNT(*) n FROM (
             SELECT CASE WHEN is_hidden=1 THEN 'hidden' WHEN is_imba=1 THEN 'imba'
             WHEN category='ready_72v' THEN 'ready_72v' WHEN category IN ('diy_cells','donor') THEN 'diy_donor' END key
-            FROM items WHERE duplicate_of IS NULL) WHERE key IS NOT NULL GROUP BY key""")}
-        counts["all"] = c.execute("SELECT COUNT(*) FROM items WHERE is_hidden=0 AND duplicate_of IS NULL").fetchone()[0]
+            FROM items WHERE duplicate_of IS NULL AND is_rejected=0 AND detail_pending=0) WHERE key IS NOT NULL GROUP BY key""")}
+        counts["all"] = c.execute("SELECT COUNT(*) FROM items WHERE is_hidden=0 AND is_rejected=0 AND detail_pending=0 AND duplicate_of IS NULL").fetchone()[0]
         return counts
 
 def hide_item(item_id):
@@ -342,7 +353,7 @@ def next_detail_jobs(source: str, limit: int = 3) -> list[dict]:
     with connect() as c:
         rows = [dict(r) for r in c.execute(
             """SELECT q.item_id,i.url,i.title,i.source FROM detail_queue q JOIN items i ON i.id=q.item_id
-               WHERE i.source=? AND q.status IN ('queued','error') AND q.attempts<4
+               WHERE i.source=? AND i.is_rejected=0 AND i.detail_pending=1 AND q.status IN ('queued','error') AND q.attempts<4
                ORDER BY q.priority DESC,q.created_at ASC LIMIT ?""", (source, limit))]
         if rows:
             ids = [row["item_id"] for row in rows]
@@ -364,21 +375,22 @@ def complete_detail(item_id: int, description: str | None = None, error: str | N
                 "price": row["price"], "snippet": row["snippet"], "description": description or "",
                 "category": row["category"], "seller_type": row["seller_type"], "city": row["city"],
                 "image_url": row["image_url"]}, known_price=row["prev_price"])
-            c.execute("""UPDATE items SET description=?,detail_fetched_at=?,effective_price=?,ah=?,wh=?,
+            c.execute("""UPDATE items SET category=?,description=?,detail_fetched_at=?,effective_price=?,ah=?,wh=?,
                        rub_per_100wh=?,is_imba=?,flags=?,gain_pct=?,net_upgrade_cost=?,drop_pct=MAX(drop_pct,?),
-                       tags=?,build_price=?,bms_a=?,chemistry=?,dimensions=?,city=COALESCE(city,?),delivery_available=?
-                       WHERE id=?""", (description or "", now(), evaluated.get("effective_price"),
+                       tags=?,build_price=?,bms_a=?,chemistry=?,dimensions=?,city=COALESCE(city,?),delivery_available=?,is_rejected=?,detail_pending=0
+                       WHERE id=?""", (evaluated.get("category"), description or "", now(), evaluated.get("effective_price"),
                        evaluated.get("ah"), evaluated.get("wh"), evaluated.get("rub_per_100wh"),
                        int(evaluated.get("is_imba", False)), json.dumps(evaluated.get("flags", {}), ensure_ascii=False),
                        evaluated.get("gain_pct"), evaluated.get("net_upgrade_cost"), evaluated.get("drop_pct", 0),
                        json.dumps(evaluated.get("tags", []), ensure_ascii=False), evaluated.get("build_price"),
                        evaluated.get("bms_a"), evaluated.get("chemistry"), evaluated.get("dimensions"),
-                       evaluated.get("city"), int(bool(evaluated.get("delivery_available"))), item_id))
+                       evaluated.get("city"), int(bool(evaluated.get("delivery_available"))),
+                       int(not evaluated.get("shortlist", False)), item_id))
         c.execute("UPDATE detail_queue SET status='complete',last_error=NULL,updated_at=? WHERE item_id=?",
                   (now(), item_id))
-    if row:
+    if row and evaluated.get("shortlist"):
         from query_miner import mine_listing
-        mine_listing(row["source"], row["query_region"] or "country", row["category"], {
+        mine_listing(row["source"], row["query_region"] or "country", evaluated.get("category") or row["category"], {
             "title": row["title"], "snippet": row["snippet"], "description": description or "",
             "seller_type": row["seller_type"], "rub_per_100wh": evaluated.get("rub_per_100wh"),
         })
@@ -386,13 +398,15 @@ def complete_detail(item_id: int, description: str | None = None, error: str | N
 
 def telemetry_queries(limit: int = 5) -> list[dict]:
     with connect() as c:
+        since = c.execute("SELECT value FROM app_meta WHERE key='scoring_v2_since'").fetchone()
+        scoring_start = since[0] if since else "0000"
         return [dict(r) for r in c.execute("""SELECT q.id,q.source,q.query_text,q.region,
                SUM(qr.valid_found) valid_found,SUM(qr.imba_found) imba_found,
                SUM(qr.private_found) private_found,MIN(qr.best_rub_per_100wh) best_rub_per_100wh
                FROM query_runs qr JOIN queries q ON q.id=qr.query_id
-               WHERE qr.run_at>=datetime('now','-24 hours') GROUP BY q.id
+               WHERE qr.run_at>=datetime('now','-24 hours') AND qr.run_at>=? GROUP BY q.id
                ORDER BY SUM(qr.imba_found) DESC,SUM(qr.private_found) DESC,
-               MIN(qr.best_rub_per_100wh) ASC LIMIT ?""", (limit,))]
+               MIN(qr.best_rub_per_100wh) ASC LIMIT ?""", (scoring_start, limit))]
 
 
 def source_health() -> dict[str, dict]:

@@ -19,7 +19,7 @@ import db
 from config import AUTH_TOKEN, PORT, PUBLIC_IP, SCAN_INTERVAL_MIN, TARGET_CITY
 from parser import get_runtime, run_scan
 from query_miner import seed_queries
-from workers import run_maintenance
+from workers import apply_quality_migration, run_maintenance
 
 lock = asyncio.Lock()
 scheduler = AsyncIOScheduler()
@@ -80,6 +80,7 @@ def _memory_telemetry():
 @asynccontextmanager
 async def lifespan(app):
     db.init_db()
+    await asyncio.to_thread(apply_quality_migration)
     seed_queries()
     scheduler.add_job(scan_job, "interval", minutes=SCAN_INTERVAL_MIN, id="scan", max_instances=1, coalesce=True)
     scheduler.add_job(maintenance_job, "interval", minutes=30, id="maintenance", max_instances=1, coalesce=True)
