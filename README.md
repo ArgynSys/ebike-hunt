@@ -1,3 +1,5 @@
+[Русский](#ebike-hunt) | [English](#english)
+
 # Ebike Hunt
 
 Ebike Hunt — автономный 24/7 скринер и самообучающийся арбитраж-комбайн для поиска выгодных аккумуляторов и ячеек. Он собирает объявления, сравнивает фактическую стоимость энергии и сохраняет историю цен. При появлении капчи браузер останавливает опрос этой площадки и передаёт управление человеку через noVNC.
@@ -92,3 +94,48 @@ python -m compileall -q .
 - `POST /api/hide/{id}` — скрытие объявления.
 
 Смотрите [ARCHITECTURE.md](ARCHITECTURE.md) для схемы хранения, формул и поведения планировщика, а [CONTRIBUTING.md](CONTRIBUTING.md) — для разработки и открытого роадмапа.
+
+---
+
+## English
+
+Ebike Hunt is an autonomous 24/7 screener that hunts for good deals on e-bike batteries and cells. It collects listings, compares the real cost of energy (₽ per 100 Wh, including extras such as a charger, a weak BMS and customs duty) and keeps price history. When a captcha shows up, the browser stops polling that marketplace and hands control to a human through noVNC.
+
+It needs no paid LLM API: search queries are stored and scored in SQLite, and new query ideas are mined from descriptions of good listings. Results are candidates only; always check battery condition, what's included and the deal terms with the seller.
+
+![Ebike Hunt: listings table (demo data)](docs/dashboard.png)
+
+### Stack
+
+- Python 3.11+, FastAPI, APScheduler, SQLite (WAL + FTS5).
+- Patchright Chromium under Xvfb; noVNC is served through a token-protected route.
+- Background worker pool: re-scoring, FTS5 and image-preview hashing.
+- Dark PWA in plain HTML/CSS/JavaScript, no frontend build step.
+
+### Quick start (Linux)
+
+Install Xvfb, x11vnc and noVNC from your distro, then:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+patchright install chromium
+cp .env.example .env
+python server.py
+```
+
+In `.env` set a long random `AUTH_TOKEN`, the address your browser reaches the server at (`PUBLIC_IP`, not `0.0.0.0`) and your search parameters (`TARGET_CITY`, voltage, series, cost estimates). Then open `http://<PUBLIC_HOST>:18765/?token=<AUTH_TOKEN>`.
+
+Auto-scan runs every 10 minutes at most (the lower bound), up to three queries per marketplace per cycle; adaptive pacing limits request rate, and a captcha puts that marketplace on cooldown until a manual check. For a server setup use the systemd units in `deploy/` behind an HTTPS reverse proxy, and never expose VNC/noVNC ports directly.
+
+The **AI export** button downloads the current filtered selection as JSON with the comparison config; phone numbers, emails and links from descriptions are stripped. You upload it to a model of your choice by hand, the project never sends data to LLM APIs.
+
+### Tests
+
+```bash
+pytest -q
+python -m compileall -q .
+```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for storage, formulas and scheduler behavior, and [CONTRIBUTING.md](CONTRIBUTING.md) for development.
